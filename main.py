@@ -10,14 +10,7 @@ import torchvision.transforms as T
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.responses import JSONResponse
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-sys.path.append(ROOT)
-sys.path.append(os.path.join(ROOT, "LabelySAM"))
-
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-BPE_PATH = r"D:\LabelyAi\LabelySAM\sam3\assets\bpe_simple_vocab_16e6.txt.gz"
-CKPT_PATH = r"D:\LabelyAi\LabelySAM\sam3_weights\sam3.pt"
-ANOMALY_THRESHOLD = 0.5
 
 app = FastAPI(title="DefectX Industrial Inspection Service")
 
@@ -35,26 +28,6 @@ def to_python(obj):
     return obj
 
 
-# =====================================================
-# SAM3 SEGMENTER (optional — used to restrict PatchCore to the object region)
-# =====================================================
-class Sam3Segmenter:
-    def __init__(self):
-        from sam3.sam3.model_builder import build_sam3_image_model
-        from sam3.sam3.model.sam3_image_processor import Sam3Processor
-        self.model = build_sam3_image_model(BPE_PATH, CKPT_PATH).to(DEVICE).eval()
-        self.processor = Sam3Processor(self.model)
-
-    @torch.inference_mode()
-    def segment(self, img: Image.Image, prompt: str):
-        state = self.processor.set_image(img, state={})
-        state = self.processor.set_text_prompt(prompt, state)
-        masks = state["masks"].cpu().numpy().astype(bool)
-        boxes = state["boxes"].cpu().numpy()
-        scores = state["scores"].cpu().numpy()
-        masks = np.array([m.squeeze() for m in masks])
-        return masks, boxes, scores
-
 
 # =====================================================
 # PATCH FEATURE EXTRACTOR (ResNet50 backbone)
@@ -70,7 +43,6 @@ class PatchFeatureExtractor(nn.Module):
         return torch.nn.functional.normalize(f, dim=1)
 
 
-sam3: Optional[Sam3Segmenter] = None
 feat_model: Optional[PatchFeatureExtractor] = None
 
 # In-memory project registry: project_id -> {"memory": Tensor, "num_refs": int, "prompt": str|None}
@@ -79,15 +51,9 @@ PROJECTS: Dict[str, Dict] = {}
 
 @app.on_event("startup")
 def load_models():
-    global sam3, feat_model
+    global feat_model
     print("⏳ Loading ResNet50 feature extractor…")
     feat_model = PatchFeatureExtractor().to(DEVICE).eval()
-    print("⏳ Loading SAM3…")
-    try:
-        sam3 = Sam3Segmenter()
-    except Exception as e:
-        print(f"⚠️  SAM3 unavailable ({e}). DefectX will run on full images.")
-        sam3 = None
     print("🚀 DefectX ready")
 
 
@@ -174,38 +140,14 @@ def overlay_with_boxes(base_img: Image.Image, boxes_abs):
 def detect_defects(img: Image.Image, memory: torch.Tensor, prompt: Optional[str],
                    conf_thresh: float = 0.35) -> dict:
     W, H = img.size
-    defect_boxes_abs = []  # (x1,y1,x2,y2,score) in full-image coords
 
-    if prompt and sam3 is not None:
-        masks, region_boxes, region_scores = sam3.segment(img, prompt)
-        if len(masks) == 0:
-            # fall back to whole image
-            amap = anomaly_map(img, memory)
-            for (x1, y1, x2, y2, s) in heatmap_to_boxes(amap):
-                if s >= conf_thresh:
-                    defect_boxes_abs.append((x1, y1, x2, y2, s))
-        else:
-            for mask, (bx1, by1, bx2, by2) in zip(masks, region_boxes.astype(int)):
-                bx1, by1 = max(0, bx1), max(0, by1)
-                bx2, by2 = min(W, bx2), min(H, by2)
-                if bx2 <= bx1 or by2 <= by1:
-                    continue
-                region_img = img.crop((bx1, by1, bx2, by2))
-                region_mask = mask[by1:by2, bx1:bx2]
-                region_np = np.array(region_img) * region_mask[..., None]
-                region_pil = Image.fromarray(region_np.astype(np.uint8))
-                amap = anomaly_map(region_pil, memory)
-                # zero out background in the heatmap
-                amap = amap * region_mask.astype(amap.dtype)
-                for (x1, y1, x2, y2, s) in heatmap_to_boxes(amap):
-                    if s < conf_thresh:
-                        continue
-                    defect_boxes_abs.append((bx1 + x1, by1 + y1, bx1 + x2, by1 + y2, s))
-    else:
-        amap = anomaly_map(img, memory)
-        for (x1, y1, x2, y2, s) in heatmap_to_boxes(amap):
-            if s >= conf_thresh:
-                defect_boxes_abs.append((x1, y1, x2, y2, s))
+    # Always run PatchCore on the full image — no SAM3 dependency
+    amap = anomaly_map(img, memory)
+    defect_boxes_abs = [
+        (x1, y1, x2, y2, s)
+        for (x1, y1, x2, y2, s) in heatmap_to_boxes(amap)
+        if s >= conf_thresh
+    ]
 
     # normalize score to [0,1] for display
     if defect_boxes_abs:
