@@ -177,8 +177,7 @@ def detect_defects(img: Image.Image, memory: torch.Tensor, prompt: Optional[str]
 # =====================================================
 @app.get("/health")
 def health():
-    return {"status": "ok", "device": DEVICE, "projects": len(PROJECTS),
-            "sam3_loaded": sam3 is not None}
+    return {"status": "ok", "device": DEVICE, "projects": len(PROJECTS)}
 
 
 @app.post("/reference")
